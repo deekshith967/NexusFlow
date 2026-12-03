@@ -15,7 +15,7 @@ NexusFlow is a workflow orchestration engine built with **NestJS, TypeScript, an
 
 **Project status:** MVP implemented. Core lifecycle and recovery behavior are covered by unit and real-PostgreSQL integration tests. The Kafka transport is implemented and unit-tested with a mocked client; live Kafka broker and multi-process deployment verification remain outstanding.
 
-**Test results:** 161 tests passing across 18 Jest suites.TypeScript typecheck, ESLint, and production build all pass.
+**Test results:** 163 tests passing across 19 Jest suites. TypeScript typecheck, ESLint, and production build all pass.
 
 **NexusFlow is a durable workflow orchestration engine built on NestJS and PostgreSQL.** Workflow definitions, versions, runs, task executions, attempts, leases, and fencing tokens are persisted in PostgreSQL, which is the authoritative store. A transactional outbox makes event publication intents durable; a scheduler claims eligible tasks with row locks, leases, and fencing tokens; workers execute deterministic built-in handlers; and an outbox relay publishes events to the message transport (Kafka in production, in-memory in local demos and tests).
 
@@ -127,8 +127,10 @@ npm run build
 npm run migrate:prod     # runs node dist/migrate.js
 ```
 
-Run migrations once per deploy, from a single process: concurrent
-migrates are not coordinated. The migrator honors `DATABASE_SSL` /
+Migrations are safe to run more than once and from several processes
+at the same time: the migrator holds a PostgreSQL advisory lock for the
+whole run, so concurrent migrators wait for each other and skip what is
+already applied. The migrator honors `DATABASE_SSL` /
 `sslmode=require`, so it works against managed PostgreSQL that
 requires TLS. `npm run demo` also applies migrations automatically.
 
@@ -260,9 +262,14 @@ the health check; background workers for `scheduler`, `worker`, and
   (dashboard-prompted) on `worker` and `relay`: `plain` for Confluent
   Cloud, `scram-sha-256` (or `-512`) for Upstash/Redpanda.
   `KAFKA_SSL=true` is already set — SASL requires TLS.
-- Migrations run once per deploy via the `api` service's
-  `preDeployCommand` (`npm run migrate:prod`). Do not add it to the
-  other services — concurrent migrates are not coordinated.
+- Migrations run when the `api` service starts
+  (`node dist/migrate.js && exec node dist/main.js`), not in a
+  `preDeployCommand`: Render only runs pre-deploy commands on paid
+  instance types, so on the Free plan the schema would never be
+  created (ADR 004). The advisory lock makes restarts, overlapping
+  deploys, and multiple api instances safe. The scheduler, worker, and
+  relay may start before the schema exists; their poll loops log the
+  error and retry until the api has migrated.
 - Plans: only the `api` web service and the database use the Free
   plan. Background workers have no free tier, so `scheduler`,
   `worker`, and `relay` use `0.5c-512mb` (the cheapest valid worker
@@ -321,9 +328,9 @@ Ways to run the engine for $0, most reliable first:
    Kafka tier (SASL_SSL, supported by the client). Hard
    limitations: the free web service **sleeps after 15 minutes
    idle and all in-process loops stop with it**; Render Free does
-   not support **`preDeployCommand`**, so migrations must run at
-   container startup (safe only with a single instance — never
-   copy that pattern to multi-instance services); Neon
+   not support **`preDeployCommand`**, so migrations run at
+   container startup (as `render.yaml` now does; the advisory lock
+   keeps this safe with more than one instance); Neon
    scale-to-zero adds wake latency and requires TLS (supported);
    free Kafka quotas must be re-verified against current vendor
    limits. Demo-grade availability only.
@@ -434,6 +441,7 @@ Suite overview (at the current HEAD):
 | `test/database/database.module.spec.ts` | unit | pool error handler never leaks driver diagnostics to logs |
 | `test/database/database.service.spec.ts` | unit (mocked `pg` pool) | query delegation, transaction commit/rollback/release paths, pool shutdown |
 | `test/database/migrations-applier.spec.ts` | unit (mocked `pg`) | migration-directory resolution; TLS-aware reachability check (explicit DATABASE_SSL, sslmode auto-detect, plain local, override parity with the app pool) |
+| `test/database/migrations-concurrency.spec.ts` | **real PostgreSQL** | concurrent migrators on an empty database all succeed and apply each file once; a migrator waits while another holds the advisory lock (ADR 004) |
 | `test/database/pg-tls-behavior.spec.ts` | **real PostgreSQL** | pins the `pg` no-plaintext-fallback behavior that forbids forcing TLS on Render's internal URL; boot check fails closed when `DATABASE_SSL=true` against a non-TLS server |
 | `test/app.module.spec.ts` | unit | module compilation, pool shutdown |
 | `test/integration/workflow-lifecycle.spec.ts` | **real PostgreSQL** | identity uniqueness incl. concurrent conflicts, draft creation, invalid-DAG rejection, publication atomicity + events, immutability, idempotent run start, task initialization |
