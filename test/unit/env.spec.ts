@@ -436,3 +436,34 @@ describe('loadEnvConfig Kafka security', () => {
     ).toThrow("KAFKA_SSL must be 'true' or 'false'");
   });
 });
+
+describe('loadEnvConfig Kafka topic creation settings', () => {
+  it('defaults to 3 partitions and replication factor 1 (single local broker)', () => {
+    const config = loadEnvConfig(baseEnv());
+
+    expect(config.kafka.topicPartitions).toBe(3);
+    expect(config.kafka.topicReplicationFactor).toBe(1);
+  });
+
+  it('accepts explicit values for managed brokers', () => {
+    const config = loadEnvConfig({
+      ...baseEnv(),
+      KAFKA_TOPIC_PARTITIONS: '6',
+      KAFKA_TOPIC_REPLICATION_FACTOR: '3',
+    });
+
+    expect(config.kafka.topicPartitions).toBe(6);
+    expect(config.kafka.topicReplicationFactor).toBe(3);
+  });
+
+  it('rejects zero, negative, and non-integer values', () => {
+    for (const bad of ['0', '-1', '1.5', 'three']) {
+      expect(() =>
+        loadEnvConfig({ ...baseEnv(), KAFKA_TOPIC_PARTITIONS: bad }),
+      ).toThrow('KAFKA_TOPIC_PARTITIONS must be a positive integer');
+      expect(() =>
+        loadEnvConfig({ ...baseEnv(), KAFKA_TOPIC_REPLICATION_FACTOR: bad }),
+      ).toThrow('KAFKA_TOPIC_REPLICATION_FACTOR must be a positive integer');
+    }
+  });
+});

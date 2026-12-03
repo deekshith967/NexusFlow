@@ -25,6 +25,16 @@ export interface KafkaConfig {
    * for plaintext/local brokers without auth.
    */
   readonly sasl?: KafkaSaslConfig;
+  /**
+   * Partition count and replication factor used when the outbox relay
+   * creates a missing topic at startup (`KAFKA_TOPIC_PARTITIONS`,
+   * `KAFKA_TOPIC_REPLICATION_FACTOR`; defaults 3 and 1, which suit a
+   * single local broker). Managed brokers usually require a higher
+   * replication factor (Confluent Cloud: 3). Topics that already exist
+   * are never changed.
+   */
+  readonly topicPartitions: number;
+  readonly topicReplicationFactor: number;
 }
 
 export interface ApiKeyConfig {
@@ -406,6 +416,16 @@ export function loadEnvConfig(
       clientId: serviceId,
       ssl: kafkaSecurity.ssl,
       sasl: kafkaSecurity.sasl,
+      topicPartitions: parsePositiveInt(
+        env.KAFKA_TOPIC_PARTITIONS,
+        3,
+        'KAFKA_TOPIC_PARTITIONS',
+      ),
+      topicReplicationFactor: parsePositiveInt(
+        env.KAFKA_TOPIC_REPLICATION_FACTOR,
+        1,
+        'KAFKA_TOPIC_REPLICATION_FACTOR',
+      ),
     },
     scheduler: {
       pollIntervalMs: parsePositiveInt(

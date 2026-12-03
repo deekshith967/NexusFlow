@@ -169,6 +169,14 @@ services:
         value: nexusflow.workflow.events
       - key: NEXUSFLOW_WORKER_GROUP
         value: nexusflow-workers
+      # Only the relay creates topics, and only missing ones. External
+      # managed brokers typically require replication factor 3
+      # (Confluent Cloud does); lower it in the dashboard if your broker
+      # has fewer brokers. Pre-created topics are used as-is.
+      - key: KAFKA_TOPIC_PARTITIONS
+        value: "3"
+      - key: KAFKA_TOPIC_REPLICATION_FACTOR
+        value: "3"
 
 databases:
   # Free plan: 1 GB storage, expires 30 days after creation with a
