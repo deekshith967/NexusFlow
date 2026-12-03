@@ -24,9 +24,18 @@ const mockConsumer = {
 
 const mockAdmin = {
   connect: jest.fn().mockResolvedValue(undefined),
-  createTopics: jest.fn().mockResolvedValue(undefined),
+  createTopics: jest.fn().mockResolvedValue(true),
+  listTopics: jest.fn().mockResolvedValue([] as string[]),
   disconnect: jest.fn().mockResolvedValue(undefined),
 };
+
+/** Shape kafkajs uses when CreateTopics fails per topic. */
+function aggregateError(...types: string[]) {
+  return Object.assign(new Error('Topic creation errors'), {
+    name: 'KafkaJSAggregateError',
+    errors: types.map((type) => ({ type, message: type })),
+  });
+}
 
 jest.mock('kafkajs', () => ({
   Kafka: jest.fn().mockImplementation(() => ({
@@ -57,6 +66,8 @@ function config(): EnvConfig {
       consumerGroup: 'test-group',
       clientId: 'kafka-test',
       ssl: false,
+      topicPartitions: 3,
+      topicReplicationFactor: 1,
     },
     scheduler: { pollIntervalMs: 20, batchLimit: 20, leaseMs: 30_000 },
     worker: { consumerGroup: 'test-group' },
@@ -97,7 +108,7 @@ describe('KafkaMessageTransport (mocked kafkajs)', () => {
     });
   });
 
-  it('creates the required topics on startup', async () => {
+  it('creates the required topics on startup with the default partition and replication settings', async () => {
     const transport = new KafkaMessageTransport(config().kafka);
 
     await transport.ensureTopics([
@@ -113,13 +124,116 @@ describe('KafkaMessageTransport (mocked kafkajs)', () => {
     });
   });
 
-  it('tolerates topic-already-exists on createTopics', async () => {
+  it('uses the configured partition count and replication factor', async () => {
+    const transport = new KafkaMessageTransport({
+      ...config().kafka,
+      topicPartitions: 6,
+      topicReplicationFactor: 3,
+    });
+
+    await transport.ensureTopics(['nexusflow.task.dispatch']);
+
+    expect(mockAdmin.createTopics).toHaveBeenCalledWith({
+      topics: [
+        { topic: 'nexusflow.task.dispatch', numPartitions: 6, replicationFactor: 3 },
+      ],
+    });
+  });
+
+  it('creates only the topics that are missing', async () => {
     const transport = new KafkaMessageTransport(config().kafka);
-    mockAdmin.createTopics.mockRejectedValueOnce({ code: 3 });
+    mockAdmin.listTopics.mockResolvedValueOnce(['nexusflow.task.dispatch']);
+
+    await transport.ensureTopics([
+      'nexusflow.task.dispatch',
+      'nexusflow.workflow.events',
+    ]);
+
+    expect(mockAdmin.createTopics).toHaveBeenCalledWith({
+      topics: [
+        { topic: 'nexusflow.workflow.events', numPartitions: 3, replicationFactor: 1 },
+      ],
+    });
+  });
+
+  it('does not call createTopics when every topic already exists (pre-created on a managed broker)', async () => {
+    const transport = new KafkaMessageTransport(config().kafka);
+    mockAdmin.listTopics.mockResolvedValueOnce([
+      'nexusflow.task.dispatch',
+      'nexusflow.workflow.events',
+      'unrelated.topic',
+    ]);
+
+    await transport.ensureTopics([
+      'nexusflow.task.dispatch',
+      'nexusflow.workflow.events',
+    ]);
+
+    expect(mockAdmin.createTopics).not.toHaveBeenCalled();
+  });
+
+  it('succeeds when creation fails but the topics exist afterwards (another relay created them)', async () => {
+    const transport = new KafkaMessageTransport(config().kafka);
+    mockAdmin.listTopics
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        'nexusflow.task.dispatch',
+        'nexusflow.workflow.events',
+      ]);
+    // kafkajs lists only the topics whose creation failed, and returns
+    // false instead of throwing when every failure is
+    // TOPIC_ALREADY_EXISTS (confirmed against Kafka 4.3.1, including a
+    // plain creation race). It throws when another error is present,
+    // e.g. one topic already exists and creating the other is denied.
+    mockAdmin.createTopics.mockRejectedValueOnce(
+      aggregateError('TOPIC_ALREADY_EXISTS', 'TOPIC_AUTHORIZATION_FAILED'),
+    );
+
+    await expect(
+      transport.ensureTopics([
+        'nexusflow.task.dispatch',
+        'nexusflow.workflow.events',
+      ]),
+    ).resolves.toBeUndefined();
+  });
+
+  it('fails with the missing topics and the broker reason when a topic cannot be created', async () => {
+    const transport = new KafkaMessageTransport({
+      ...config().kafka,
+      ssl: true,
+      sasl: {
+        mechanism: 'plain',
+        username: 'svc-user',
+        password: 'super-secret-broker-password',
+      },
+      topicReplicationFactor: 1,
+    });
+    mockAdmin.listTopics
+      .mockResolvedValueOnce(['nexusflow.task.dispatch'])
+      .mockResolvedValueOnce(['nexusflow.task.dispatch']);
+    mockAdmin.createTopics.mockRejectedValueOnce(
+      aggregateError('INVALID_REPLICATION_FACTOR'),
+    );
+
+    const failure = transport.ensureTopics([
+      'nexusflow.task.dispatch',
+      'nexusflow.workflow.events',
+    ]);
+
+    await expect(failure).rejects.toThrow(
+      /nexusflow\.workflow\.events.*replicationFactor=1.*INVALID_REPLICATION_FACTOR.*KAFKA_TOPIC_REPLICATION_FACTOR/,
+    );
+    await expect(failure).rejects.not.toThrow(/nexusflow\.task\.dispatch/);
+    await expect(failure).rejects.not.toThrow(/super-secret-broker-password|svc-user/);
+  });
+
+  it('surfaces a non-aggregate creation error message when the topic is still missing', async () => {
+    const transport = new KafkaMessageTransport(config().kafka);
+    mockAdmin.createTopics.mockRejectedValueOnce(new Error('Request timed out'));
 
     await expect(
       transport.ensureTopics(['nexusflow.task.dispatch']),
-    ).resolves.toBeUndefined();
+    ).rejects.toThrow(/nexusflow\.task\.dispatch.*Request timed out/);
   });
 
   it('subscribes the consumer group to the dispatch topic and maps messages', async () => {

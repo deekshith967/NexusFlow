@@ -39,6 +39,25 @@ function toKafkaSasl(sasl: KafkaSaslConfig) {
 }
 
 /**
+ * Short, credential-free description of a kafkajs error. A
+ * KafkaJSAggregateError (one error per topic) carries the broker's
+ * error types, e.g. TOPIC_AUTHORIZATION_FAILED or
+ * INVALID_REPLICATION_FACTOR.
+ */
+function describeKafkaError(error: unknown): string {
+  const nested = (error as { errors?: unknown })?.errors;
+
+  if (Array.isArray(nested) && nested.length > 0) {
+    const types = nested.map(
+      (e) => (e as { type?: string })?.type ?? (e as Error)?.message ?? 'unknown',
+    );
+    return [...new Set(types)].join(', ');
+  }
+
+  return (error as Error)?.message ?? String(error);
+}
+
+/**
  * Kafka transport (production). Publication is at-least-once:
  * - idempotent producer with acks=all
  * - consumer group with server-side offset tracking; offsets are NOT
@@ -165,24 +184,57 @@ export class KafkaMessageTransport implements MessageTransport {
     return admin;
   }
 
+  /**
+   * Makes sure every required topic exists, creating only the missing
+   * ones with the configured partition count and replication factor.
+   * Existing topics are never altered.
+   *
+   * Creation can fail for reasons that do not matter if the topic is
+   * already there or appears meanwhile: the credentials may lack
+   * permission to create topics (common on managed brokers, where
+   * topics are pre-created), or another relay may create it at the
+   * same moment. So after a failed create the topics are listed
+   * again, and startup only fails if a required topic is still
+   * missing. That error names the missing topics and keeps the
+   * broker's reason; it never includes credentials.
+   */
   async ensureTopics(topics: readonly string[]): Promise<void> {
     const admin = await this.getAdmin();
-    const spec = topics.map((topic) => ({
-      topic,
-      numPartitions: 3,
-      replicationFactor: 1,
-    }));
+    const missing = await this.missingTopics(admin, topics);
+
+    if (missing.length === 0) {
+      return;
+    }
 
     try {
-      await admin.createTopics({ topics: spec });
+      await admin.createTopics({
+        topics: missing.map((topic) => ({
+          topic,
+          numPartitions: this.config.topicPartitions,
+          replicationFactor: this.config.topicReplicationFactor,
+        })),
+      });
     } catch (error) {
-      // TopicAlreadyExists (3) and NotController (-1) are expected/handled.
-      const code = (error as { code?: number })?.code;
+      const stillMissing = await this.missingTopics(admin, missing);
 
-      if (code !== 3 && code !== -1) {
-        throw error;
+      if (stillMissing.length > 0) {
+        throw new Error(
+          `Kafka topics missing and could not be created: ${stillMissing.join(', ')} ` +
+            `(partitions=${this.config.topicPartitions}, ` +
+            `replicationFactor=${this.config.topicReplicationFactor}): ` +
+            `${describeKafkaError(error)}. Create them on the broker, or set ` +
+            'KAFKA_TOPIC_PARTITIONS / KAFKA_TOPIC_REPLICATION_FACTOR to values the broker accepts.',
+        );
       }
     }
+  }
+
+  private async missingTopics(
+    admin: ReturnType<Kafka['admin']>,
+    topics: readonly string[],
+  ): Promise<string[]> {
+    const existing = new Set(await admin.listTopics());
+    return topics.filter((topic) => !existing.has(topic));
   }
 
   // -------------------------------------------------------------------------

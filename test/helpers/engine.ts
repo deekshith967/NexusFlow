@@ -65,6 +65,8 @@ export function baseConfig(options: BaseConfigOptions = {}): EnvConfig {
       consumerGroup: 'test-workers',
       clientId: 'test',
       ssl: false,
+      topicPartitions: 3,
+      topicReplicationFactor: 1,
     },
     scheduler: {
       pollIntervalMs: options.pollIntervalMs ?? 20,
