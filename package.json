@@ -19,6 +19,7 @@
     "lint": "eslint \"{src,test}/**/*.ts\"",
     "demo": "ts-node --files scripts/e2e-demo.ts",
     "demo:local": "node scripts/demo-local.mjs",
+    "e2e:kafka": "node scripts/kafka-e2e.mjs",
     "migrate": "ts-node --files src/migrate.ts",
     "migrate:prod": "node dist/migrate.js"
   },
