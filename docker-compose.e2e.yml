@@ -1,0 +1,144 @@
+# Real-Kafka, multi-process end-to-end harness (ADR 005).
+#
+# VERIFICATION TOOLING ONLY. This is not a supported deployment:
+# render.yaml is the deployment blueprint. Every credential below is a
+# throwaway test value for this harness and must never be reused.
+#
+# Run it through the driver, which builds, starts, tests, and always
+# tears down (docker compose ... down -v):
+#
+#   npm run e2e:kafka
+#
+# Host ports are bound to 127.0.0.1 and chosen to avoid other local
+# PostgreSQL / Kafka containers. Kafka is reachable only inside the
+# compose network.
+
+name: nexusflow-e2e
+
+x-nexusflow-env: &nexusflow-env
+  DATABASE_URL: postgres://nexusflow:nexusflow-e2e-test-only@postgres:5432/nexusflow
+  NEXUSFLOW_TRANSPORT: kafka
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+  KAFKA_TOPIC_PARTITIONS: "3"
+  KAFKA_TOPIC_REPLICATION_FACTOR: "1"
+  NEXUSFLOW_DISPATCH_TOPIC: nexusflow.task.dispatch
+  NEXUSFLOW_LIFECYCLE_TOPIC: nexusflow.workflow.events
+  NEXUSFLOW_WORKER_GROUP: nexusflow-workers
+  # Short lease so lease-expiry recovery is observable within a run.
+  NEXUSFLOW_LEASE_MS: "5000"
+  # Bounded publish so a Kafka outage turns into recorded, retryable
+  # failures quickly instead of 30 s waits per event.
+  RELAY_PUBLISH_TIMEOUT_MS: "5000"
+
+x-nexusflow-role: &nexusflow-role
+  image: nexusflow-e2e:local
+  pull_policy: never
+  restart: "no"
+  depends_on:
+    postgres:
+      condition: service_healthy
+    kafka:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: nexusflow
+      POSTGRES_PASSWORD: nexusflow-e2e-test-only
+      POSTGRES_DB: nexusflow
+    ports:
+      - "127.0.0.1:55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nexusflow -d nexusflow"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  kafka:
+    image: apache/kafka:4.3.1
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      # Like managed brokers: the relay must create the topics itself.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 3s
+      timeout: 10s
+      retries: 40
+
+  api:
+    <<: *nexusflow-role
+    build:
+      context: .
+      dockerfile: Dockerfile
+    pull_policy: build
+    # Same start command as the Render api service (ADR 004).
+    command: ["sh", "-c", "node dist/migrate.js && exec node dist/main.js"]
+    environment:
+      <<: *nexusflow-env
+      NEXUSFLOW_ROLE: api
+      NEXUSFLOW_SERVICE_ID: api-1
+      # Test-only key: name:secret:tenant-UUID.
+      NEXUSFLOW_API_KEYS: e2e:nexusflow-e2e-test-only-key:11111111-1111-4111-8111-111111111111
+    ports:
+      - "127.0.0.1:53000:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  # Distinct NEXUSFLOW_SERVICE_ID per container: every process here is
+  # PID 1, so owner names must not rely on the PID (ADR 005).
+  scheduler-1:
+    <<: *nexusflow-role
+    environment:
+      <<: *nexusflow-env
+      NEXUSFLOW_ROLE: scheduler
+      NEXUSFLOW_SERVICE_ID: scheduler-1
+
+  scheduler-2:
+    <<: *nexusflow-role
+    environment:
+      <<: *nexusflow-env
+      NEXUSFLOW_ROLE: scheduler
+      NEXUSFLOW_SERVICE_ID: scheduler-2
+
+  worker-1:
+    <<: *nexusflow-role
+    environment:
+      <<: *nexusflow-env
+      NEXUSFLOW_ROLE: worker
+      NEXUSFLOW_SERVICE_ID: worker-1
+
+  worker-2:
+    <<: *nexusflow-role
+    environment:
+      <<: *nexusflow-env
+      NEXUSFLOW_ROLE: worker
+      NEXUSFLOW_SERVICE_ID: worker-2
+
+  relay-1:
+    <<: *nexusflow-role
+    environment:
+      <<: *nexusflow-env
+      NEXUSFLOW_ROLE: outbox-relay
+      NEXUSFLOW_SERVICE_ID: relay-1
+
+  relay-2:
+    <<: *nexusflow-role
+    environment:
+      <<: *nexusflow-env
+      NEXUSFLOW_ROLE: outbox-relay
+      NEXUSFLOW_SERVICE_ID: relay-2
