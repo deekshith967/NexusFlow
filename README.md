@@ -15,7 +15,7 @@ NexusFlow is a workflow orchestration engine built with **NestJS, TypeScript, an
 
 **Project status:** MVP implemented. Core lifecycle and recovery behavior are covered by unit and real-PostgreSQL integration tests. The Kafka transport is implemented and unit-tested with a mocked client; live Kafka broker and multi-process deployment verification remain outstanding.
 
-**Test results:** 163 tests passing across 19 Jest suites. TypeScript typecheck, ESLint, and production build all pass.
+**Test results:** 171 tests passing across 19 Jest suites. TypeScript typecheck, ESLint, and production build all pass.
 
 **NexusFlow is a durable workflow orchestration engine built on NestJS and PostgreSQL.** Workflow definitions, versions, runs, task executions, attempts, leases, and fencing tokens are persisted in PostgreSQL, which is the authoritative store. A transactional outbox makes event publication intents durable; a scheduler claims eligible tasks with row locks, leases, and fencing tokens; workers execute deterministic built-in handlers; and an outbox relay publishes events to the message transport (Kafka in production, in-memory in local demos and tests).
 
