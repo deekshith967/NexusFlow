@@ -34,11 +34,15 @@ services:
     runtime: node
     plan: free
     buildCommand: npm ci && npm run build
-    # Migrations run ONCE per deploy, from the api service only. Do not
-    # copy this to the other services: concurrent migrates are not
-    # coordinated and would fail the deploy.
-    preDeployCommand: npm run migrate:prod
-    startCommand: node dist/main.js
+    # Migrations run at api startup, not in preDeployCommand: Render only
+    # runs pre-deploy commands on paid instance types, so on the Free
+    # plan a preDeployCommand is skipped and the schema is never created
+    # (ADR 004). The migrator is idempotent and holds a PostgreSQL
+    # advisory lock, so restarts, overlapping deploys, or more than one
+    # api instance are safe. `exec` hands PID/signals to the app so
+    # graceful shutdown still runs. If migrations fail, the app does not
+    # start and the deploy fails its health check.
+    startCommand: node dist/migrate.js && exec node dist/main.js
     # No maxShutdownDelaySeconds: the stateless API needs no drain
     # beyond the default 30s grace.
     healthCheckPath: /health/ready

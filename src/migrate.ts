@@ -10,8 +10,9 @@
  * Idempotent: already-applied migrations are skipped (tracked in
  * schema_migrations). Honors DATABASE_SSL / sslmode=require for
  * TLS-mandating PostgreSQL endpoints (leave DATABASE_SSL unset for
- * Render's internal URL). Run once per deploy, from a single process:
- * concurrent migrates are not coordinated.
+ * Render's internal URL). Concurrent runs are serialized by a
+ * PostgreSQL advisory lock (see applyMigrations), so running it from
+ * several processes at once is safe.
  */
 import {
   applyMigrations,

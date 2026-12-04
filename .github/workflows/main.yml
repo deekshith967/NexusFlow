@@ -77,7 +77,7 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Migrate (compiled entrypoint, same as Render preDeployCommand)
+      - name: Migrate (compiled entrypoint, same as the Render api start command)
         run: npm run migrate:prod
 
       - name: Run end-to-end demo

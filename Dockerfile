@@ -2,8 +2,9 @@
 #
 # The same image serves every NexusFlow role; the role is selected at
 # runtime with NEXUSFLOW_ROLE (api | scheduler | worker | outbox-relay).
-# Run `npm run migrate:prod` (or `node dist/migrate.js`) once per deploy,
-# from a single process, before starting the roles.
+# Run `npm run migrate:prod` (or `node dist/migrate.js`) before starting
+# the roles. It is idempotent and serialized by a PostgreSQL advisory
+# lock, so running it more than once (or concurrently) is safe.
 #
 # Node.js is pinned to 22.22.0, matching .node-version (Render) and the
 # engines field in package.json.
