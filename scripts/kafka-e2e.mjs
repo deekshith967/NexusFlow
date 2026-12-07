@@ -28,9 +28,13 @@ import pg from 'pg';
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const COMPOSE_FILE = path.join(REPO, 'docker-compose.e2e.yml');
 const PROJECT = 'nexusflow-e2e';
-const API = 'http://127.0.0.1:53000';
+// Host ports stay below the OS dynamic range (49152+ on Windows), where
+// Hyper-V reserves blocks that change across reboots. Override with
+// E2E_PG_PORT / E2E_API_PORT (also read by docker-compose.e2e.yml).
+const PG_PORT = process.env.E2E_PG_PORT ?? '25432';
+const API = `http://127.0.0.1:${process.env.E2E_API_PORT ?? '23000'}`;
 const DATABASE_URL =
-  'postgres://nexusflow:nexusflow-e2e-test-only@127.0.0.1:55432/nexusflow';
+  `postgres://nexusflow:nexusflow-e2e-test-only@127.0.0.1:${PG_PORT}/nexusflow`;
 const API_KEY = 'nexusflow-e2e-test-only-key';
 const TENANT = '11111111-1111-4111-8111-111111111111';
 const LEASE_MS = 5000;
@@ -568,38 +572,47 @@ async function main() {
   log('building the NexusFlow image from the Dockerfile');
   compose(['build', 'api'], { inherit: true });
 
-  // Staged start: only the relay creates topics, and a worker whose
-  // subscribe fails because the dispatch topic does not exist yet exits
-  // at boot (found by this harness; see README Limitations). Relays go
-  // first so the remaining scenarios can run.
-  log('starting postgres, kafka, api, and both relays');
-  compose(['up', '-d', '--wait', '--wait-timeout', '240', 'api', 'relay-1', 'relay-2'], {
-    inherit: true,
-  });
-  await waitFor(
-    'both relays to create the topics and start',
-    async () => {
-      const relayLogs = compose(['logs', '--no-color', 'relay-1', 'relay-2'], { allowFail: true });
-      return (relayLogs.match(/Outbox relay relay-relay-\d-\d+ started/g) ?? []).length >= 2;
-    },
-    { timeoutMs: 120_000, intervalMs: 1000 },
-  );
-
-  log('starting both schedulers and both workers');
+  // Workers start BEFORE any relay, so the topics do not exist yet: only
+  // the relay creates them. A worker must wait for the topic instead of
+  // exiting (it used to exit at boot; found by this harness).
+  log('starting postgres, kafka, api, both schedulers, and both workers (no relay yet)');
   compose(
-    ['up', '-d', '--wait', '--wait-timeout', '120', 'scheduler-1', 'scheduler-2', 'worker-1', 'worker-2'],
+    ['up', '-d', '--wait', '--wait-timeout', '240', 'api', 'scheduler-1', 'scheduler-2', 'worker-1', 'worker-2'],
     { inherit: true },
   );
+  await waitFor(
+    'both workers to report the missing dispatch topic and keep waiting',
+    async () => {
+      const workerLogs = compose(['logs', '--no-color', 'worker-1', 'worker-2'], { allowFail: true });
+      return (workerLogs.match(/worker-(\d)-1 .*does not exist yet/g) ?? [])
+        .map((line) => line.match(/worker-(\d)-1/)[1])
+        .filter((id, i, all) => all.indexOf(id) === i).length >= 2;
+    },
+    { timeoutMs: 60_000, intervalMs: 1000 },
+  );
+  const exited = compose(['ps', '--status', 'exited', '--services'], { allowFail: true }).trim();
+
+  if (exited) {
+    throw new Error(`containers exited while the topics were missing: ${exited}`);
+  }
+
+  log('workers are waiting for the topic; starting both relays');
+  compose(['up', '-d', '--wait', '--wait-timeout', '120', 'relay-1', 'relay-2'], { inherit: true });
 
   pool = new pg.Pool({ connectionString: DATABASE_URL, max: 4 });
   await waitFor(
-    'both workers to subscribe',
+    'both relays to create the topics and both workers to subscribe',
     async () => {
+      const relayLogs = compose(['logs', '--no-color', 'relay-1', 'relay-2'], { allowFail: true });
       const workerLogs = compose(['logs', '--no-color', 'worker-1', 'worker-2'], { allowFail: true });
-      return (workerLogs.match(/Worker worker-worker-\d-\d+ consuming/g) ?? []).length >= 2;
+      return (
+        (relayLogs.match(/Outbox relay relay-relay-\d-\d+ started/g) ?? []).length >= 2 &&
+        (workerLogs.match(/Worker worker-worker-\d-\d+ consuming/g) ?? []).length >= 2
+      );
     },
     { timeoutMs: 120_000, intervalMs: 1000 },
   );
+  log('both workers subscribed after the relays created the topics');
 
   const results = [];
 

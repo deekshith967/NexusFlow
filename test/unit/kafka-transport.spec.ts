@@ -408,6 +408,81 @@ describe('KafkaMessageTransport (mocked kafkajs)', () => {
     expect(mockProducer.send).toHaveBeenCalledTimes(4);
   });
 
+  it('waits for a missing dispatch topic instead of failing startup (the relay creates it)', async () => {
+    // kafkajs surfaces a not-yet-created topic as a protocol error with
+    // this type; only the relay creates topics, so a worker can start first.
+    const unknownTopic = Object.assign(
+      new Error('This server does not host this topic-partition'),
+      { name: 'KafkaJSProtocolError', type: 'UNKNOWN_TOPIC_OR_PARTITION' },
+    );
+    mockConsumer.subscribe
+      .mockRejectedValueOnce(unknownTopic)
+      .mockRejectedValueOnce(unknownTopic);
+    const transport = new KafkaMessageTransport(config().kafka);
+
+    jest.useFakeTimers();
+    try {
+      const subscribed = transport.consumer.subscribe({
+        group: 'test-group',
+        topic: 'nexusflow.task.dispatch',
+        handler: () => Promise.resolve(),
+      });
+      await jest.advanceTimersByTimeAsync(10_000);
+      await expect(subscribed).resolves.toBeUndefined();
+    } finally {
+      jest.useRealTimers();
+    }
+
+    expect(mockConsumer.subscribe).toHaveBeenCalledTimes(3);
+    expect(mockConsumer.run).toHaveBeenCalledTimes(1);
+  });
+
+  it('still fails subscribe on errors other than a missing topic', async () => {
+    mockConsumer.subscribe.mockRejectedValueOnce(
+      Object.assign(new Error('Not authorized to access topics'), {
+        type: 'TOPIC_AUTHORIZATION_FAILED',
+      }),
+    );
+    const transport = new KafkaMessageTransport(config().kafka);
+
+    await expect(
+      transport.consumer.subscribe({
+        group: 'test-group',
+        topic: 'nexusflow.task.dispatch',
+        handler: () => Promise.resolve(),
+      }),
+    ).rejects.toThrow('Not authorized to access topics');
+    expect(mockConsumer.subscribe).toHaveBeenCalledTimes(1);
+    expect(mockConsumer.run).not.toHaveBeenCalled();
+  });
+
+  it('stops waiting for a missing topic when the transport is closed', async () => {
+    const unknownTopic = Object.assign(new Error('This server does not host this topic-partition'), {
+      type: 'UNKNOWN_TOPIC_OR_PARTITION',
+    });
+    mockConsumer.subscribe.mockRejectedValue(unknownTopic);
+    const transport = new KafkaMessageTransport(config().kafka);
+
+    jest.useFakeTimers();
+    try {
+      const subscribed = transport.consumer.subscribe({
+        group: 'test-group',
+        topic: 'nexusflow.task.dispatch',
+        handler: () => Promise.resolve(),
+      });
+      const outcome = expect(subscribed).rejects.toThrow(/closed while waiting/);
+      await jest.advanceTimersByTimeAsync(1_000);
+      await transport.close();
+      await jest.advanceTimersByTimeAsync(10_000);
+      await outcome;
+    } finally {
+      jest.useRealTimers();
+      mockConsumer.subscribe.mockResolvedValue(undefined);
+    }
+
+    expect(mockConsumer.run).not.toHaveBeenCalled();
+  });
+
   it('surfaces consumer connection failures on subscribe', async () => {
     const transport = new KafkaMessageTransport(config().kafka);
     mockConsumer.connect.mockRejectedValueOnce(

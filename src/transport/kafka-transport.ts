@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { Kafka, logLevel } from 'kafkajs';
 
 import { KafkaConfig, KafkaSaslConfig } from '../config/env';
@@ -7,6 +8,10 @@ import type {
   TransportMessage,
   TransportPublisher,
 } from './types';
+
+/** Backoff while waiting for a topic the relay has not created yet. */
+const TOPIC_WAIT_INITIAL_MS = 500;
+const TOPIC_WAIT_MAX_MS = 5_000;
 
 /**
  * Maps our SASL config to the KafkaJS client options. KafkaJS types
@@ -71,6 +76,7 @@ export class KafkaMessageTransport implements MessageTransport {
   readonly publisher: TransportPublisher;
   readonly consumer: TransportConsumer;
 
+  private readonly logger = new Logger('KafkaMessageTransport');
   private readonly kafka: Kafka;
   private producer: ReturnType<Kafka['producer']> | null = null;
   private admin: ReturnType<Kafka['admin']> | null = null;
@@ -91,7 +97,7 @@ export class KafkaMessageTransport implements MessageTransport {
       // TLS (verified against system CAs) and SASL for managed
       // brokers; both stay absent for local plaintext brokers. The
       // combination is validated in env.ts (SASL requires TLS), and
-      // secrets are never logged (this class logs nothing).
+      // secrets are never logged (this class only logs topic names).
       ...(config.ssl ? { ssl: true } : {}),
       ...(config.sasl ? { sasl: toKafkaSasl(config.sasl) } : {}),
     });
@@ -258,7 +264,7 @@ export class KafkaMessageTransport implements MessageTransport {
       void this.reconnectConsumer(group, topic, handler);
     });
 
-    await consumer.subscribe({ topic, fromBeginning: false });
+    await this.subscribeWhenTopicExists(consumer, topic);
 
     await consumer.run({
       eachMessage: async ({ message }) => {
@@ -279,6 +285,40 @@ export class KafkaMessageTransport implements MessageTransport {
         });
       },
     });
+  }
+
+  /**
+   * Subscribes, waiting while the topic does not exist yet. Only the
+   * outbox relay creates topics, so a worker that starts first would
+   * otherwise exit at boot (found by the real-Kafka harness, ADR 005).
+   * kafkajs reports a missing topic as UNKNOWN_TOPIC_OR_PARTITION and
+   * leaves the consumer reusable, so the same consumer retries with
+   * backoff. Any other error still fails immediately, and closing the
+   * transport ends the wait.
+   */
+  private async subscribeWhenTopicExists(
+    consumer: ReturnType<Kafka['consumer']>,
+    topic: string,
+  ): Promise<void> {
+    for (let delayMs = TOPIC_WAIT_INITIAL_MS; ; delayMs = Math.min(delayMs * 2, TOPIC_WAIT_MAX_MS)) {
+      try {
+        await consumer.subscribe({ topic, fromBeginning: false });
+        return;
+      } catch (error) {
+        if ((error as { type?: string })?.type !== 'UNKNOWN_TOPIC_OR_PARTITION' || this.closed) {
+          throw error;
+        }
+      }
+
+      this.logger.warn(
+        `Kafka topic ${topic} does not exist yet (the outbox relay creates it); retrying subscribe in ${delayMs}ms`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+
+      if (this.closed) {
+        throw new Error(`Kafka transport closed while waiting for topic ${topic}`);
+      }
+    }
   }
 
   /**
