@@ -82,3 +82,36 @@ jobs:
 
       - name: Run end-to-end demo
         run: npm run demo
+
+  kafka-e2e:
+    name: Real-Kafka multi-process E2E (ADR 005)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.0"
+          cache: npm
+
+      - name: Install dependencies (driver uses pg)
+        run: npm ci
+
+      - name: Build image and run the harness (Dockerfile, Kafka, 7 NexusFlow containers)
+        # The runner context is only available inside steps, not in
+        # job-level env.
+        env:
+          E2E_LOG_DIR: ${{ runner.temp }}/kafka-e2e-logs
+        run: npm run e2e:kafka
+
+      - name: Upload container logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kafka-e2e-logs
+          path: ${{ runner.temp }}/kafka-e2e-logs
+          if-no-files-found: ignore

@@ -8,6 +8,7 @@
  * execution -> conditional completion -> dependency activation ->
  * workflow completion, with retries and failure policies.
  */
+import { Logger } from '@nestjs/common';
 import type { Pool } from 'pg';
 
 import { baseConfig, createEngine, Engine, setupRun, task } from '../helpers/engine';
@@ -108,6 +109,7 @@ describe('end-to-end workflow execution', () => {
     // Long sleep handler with a short lease: the worker "crashes" (the
     // test never reports) and the lease expires while the handler would
     // still be running. Recovery reclaims with a higher fencing token.
+    const logSpy = jest.spyOn(Logger.prototype, 'log');
     const { workflowRunId } = await setupRun(
       engine,
       [
@@ -191,6 +193,76 @@ describe('end-to-end workflow execution', () => {
     ).rows.map((r) => r.state);
     expect(attemptStates[0]).toBe('ABANDONED');
     expect(attemptStates).toContain('SUCCEEDED');
+
+    // The stale first worker's rejected report must not be logged as a
+    // success; only the replacement attempt's accepted report is.
+    const messages = logSpy.mock.calls.map((call) => String(call[0]));
+    logSpy.mockRestore();
+    expect(messages).toContainEqual(
+      expect.stringMatching(/^Success report for .* not applied \(stale or duplicate\)/),
+    );
+    expect(messages.filter((m) => /^Task longrun succeeded/.test(m))).toEqual([
+      expect.stringMatching(/\(attempt [2-9]\d*\)$/),
+    ]);
+  }, 30_000);
+
+  it('a dispatch delivered late in its lease still completes: the worker renews right after starting', async () => {
+    // Regression for the livelock found by the real-Kafka harness
+    // (ADR 005): a dispatch that waited in the queue for most of its
+    // lease started fine, but the first renewal came leaseMs/3 later,
+    // after the lease had expired, so the result was always rejected
+    // and the task was reclaimed forever.
+    const leaseMs = 900;
+    const lateEngine = await createEngine(pool, baseConfig({ leaseMs }));
+
+    try {
+      const { workflowRunId } = await setupRun(
+        lateEngine,
+        [
+          task('late', [], {
+            handlerType: 'sleep',
+            configuration: { ms: 1_200 },
+            timeoutMs: 10_000,
+          }),
+        ],
+        { name: `late-dispatch-${Date.now()}` },
+      );
+
+      // Claim (lease starts now), then hold the dispatch back for most
+      // of the lease before the relay publishes it, like a message
+      // queued behind a long handler on the same Kafka partition.
+      await lateEngine.scheduler.scan();
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      await lateEngine.relay.pump();
+
+      // No scheduler ticks from here on: nothing may reclaim the task,
+      // so only the worker's own renewals keep the lease alive.
+      await lateEngine.transport.drain(10_000);
+
+      const exec = (
+        await pool.query<{ state: string; fencing_token: number }>(
+          'SELECT state, fencing_token FROM task_executions WHERE workflow_run_id = $1',
+          [workflowRunId],
+        )
+      ).rows[0];
+      expect(exec).toEqual({ state: 'SUCCEEDED', fencing_token: 1 });
+
+      const attempts = (
+        await pool.query<{ attempt_number: number; state: string }>(
+          `
+          SELECT attempt_number, state FROM task_attempts
+          WHERE task_execution_id = (
+            SELECT task_execution_id FROM task_executions
+            WHERE workflow_run_id = $1
+          )
+        `,
+          [workflowRunId],
+        )
+      ).rows;
+      expect(attempts).toEqual([{ attempt_number: 1, state: 'SUCCEEDED' }]);
+    } finally {
+      await lateEngine.stop();
+    }
   }, 30_000);
 
   it('FAIL_WORKFLOW: a permanent failure fails the run and blocks the rest', async () => {

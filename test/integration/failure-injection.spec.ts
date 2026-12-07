@@ -21,6 +21,16 @@ import { definition } from '../helpers/factory';
 import { startTestDb, TestDb } from '../helpers/test-db';
 
 /**
+ * How the lost backend surfaces depends on timing: pg_terminate_backend
+ * returns before the server closes the socket. If COMMIT is sent first,
+ * pg reports "Connection terminated unexpectedly"; if the client sees
+ * the closed connection first, it marks itself broken and rejects COMMIT
+ * with "Client has encountered a connection error and is not queryable".
+ * Either way nothing was committed, which each test checks separately.
+ */
+const LOST_CONNECTION = /terminat|not queryable/i;
+
+/**
  * DatabaseService whose next transaction loses its PostgreSQL backend
  * after the operation ran but before COMMIT.
  */
@@ -102,7 +112,7 @@ describe('failure injection and races (real PostgreSQL)', () => {
       crashing().transaction((client) =>
         claimBatch(client, { batchSize: 50, leaseOwner: 'doomed', schedulerId: 'doomed', leaseMs: 30_000 }),
       ),
-    ).rejects.toThrow(/terminat/i);
+    ).rejects.toThrow(LOST_CONNECTION);
 
     const row = (
       await pool.query<{ state: string; fencing_token: number; lease_owner: string | null; attempt_count: number }>(
@@ -144,7 +154,7 @@ describe('failure injection and races (real PostgreSQL)', () => {
       output: { ok: true },
     };
 
-    await expect(completeSuccess(crashing(), report)).rejects.toThrow(/terminat/i);
+    await expect(completeSuccess(crashing(), report)).rejects.toThrow(LOST_CONNECTION);
 
     const states = async () =>
       Object.fromEntries(
@@ -208,7 +218,7 @@ describe('failure injection and races (real PostgreSQL)', () => {
       failurePolicy: FailurePolicy.FAIL_WORKFLOW,
     };
 
-    await expect(completeFailure(crashing(), report)).rejects.toThrow(/terminat/i);
+    await expect(completeFailure(crashing(), report)).rejects.toThrow(LOST_CONNECTION);
 
     const run = await pool.query<{ state: string }>('SELECT state FROM workflow_runs WHERE workflow_run_id = $1', [
       workflowRunId,
@@ -254,7 +264,7 @@ describe('failure injection and races (real PostgreSQL)', () => {
       idempotencyKey: 'fi-start-key',
     };
 
-    await expect(new RunService(crashing()).startRun(start)).rejects.toThrow(/terminat/i);
+    await expect(new RunService(crashing()).startRun(start)).rejects.toThrow(LOST_CONNECTION);
 
     expect(
       await count('SELECT count(*)::int AS n FROM workflow_runs WHERE workflow_id = $1', [workflow.workflow_id]),

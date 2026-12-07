@@ -165,6 +165,27 @@ export class WorkerService implements OnModuleInit, OnApplicationShutdown {
       return;
     }
 
+    // D.10: renew once right away. Starting does not extend the lease,
+    // and a dispatch can wait in the queue (e.g. behind a long handler
+    // on the same Kafka partition) for most of its lease. Without this,
+    // the first periodic renewal (leaseMs / 3 later) could find the
+    // lease already expired, so every result would be rejected and the
+    // task reclaimed forever. A failed renewal means we are stale: do
+    // not run the handler.
+    const leaseMs = this.config.scheduler.leaseMs;
+    const renewedAtStart = await renewLease(this.database, {
+      taskExecutionId: payload.taskExecutionId,
+      fencingToken: payload.fencingToken,
+      leaseMs,
+    });
+
+    if (!renewedAtStart) {
+      this.logger.log(
+        `Lease for ${payload.taskExecutionId} expired before execution; not executing`,
+      );
+      return;
+    }
+
     const definition = await this.loadDefinition(payload.taskExecutionId);
 
     if (!definition) {
@@ -180,7 +201,6 @@ export class WorkerService implements OnModuleInit, OnApplicationShutdown {
     // Renew the lease while the handler runs so long tasks are not
     // reclaimed. A failed renewal means we are stale: stop renewing and
     // let the report be rejected by the database.
-    const leaseMs = this.config.scheduler.leaseMs;
     const renewIntervalMs = Math.max(100, Math.floor(leaseMs / 3));
     let stale = false;
     const renewTimer = setInterval(() => {
@@ -210,16 +230,25 @@ export class WorkerService implements OnModuleInit, OnApplicationShutdown {
     const { result, timedOut } = outcome;
 
     if (result.status === 'succeeded') {
-      await completeSuccess(this.database, {
+      const report = await completeSuccess(this.database, {
         taskExecutionId: payload.taskExecutionId,
         attemptId: payload.taskAttemptId,
         fencingToken: payload.fencingToken,
         workerId: this.workerId,
         output: result.output,
       });
-      this.logger.log(
-        `Task ${payload.taskKey ?? payload.taskExecutionId} succeeded (attempt ${payload.attemptNumber})`,
-      );
+
+      // Only claim success when the database accepted the report; a
+      // stale or duplicate report changes nothing (D.11).
+      if (report.applied) {
+        this.logger.log(
+          `Task ${payload.taskKey ?? payload.taskExecutionId} succeeded (attempt ${payload.attemptNumber})`,
+        );
+      } else {
+        this.logger.log(
+          `Success report for ${payload.taskExecutionId} not applied (stale or duplicate); run=${report.runState}`,
+        );
+      }
     } else {
       await this.reportFailure(payload, definition, {
         code: result.failureCode,

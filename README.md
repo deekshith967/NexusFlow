@@ -13,13 +13,13 @@ NexusFlow is a workflow orchestration engine built with **NestJS, TypeScript, an
 - **Workflow management:** Versioning, DAG validation, publication, and idempotent run creation.
 - **API:** NestJS HTTP control plane with API-key authentication and tenant isolation.
 
-**Project status:** MVP implemented. Core lifecycle and recovery behavior are covered by unit and real-PostgreSQL integration tests. The Kafka transport is implemented and unit-tested with a mocked client; live Kafka broker and multi-process deployment verification remain outstanding.
+**Project status:** MVP implemented. Core lifecycle and recovery behavior are covered by unit and real-PostgreSQL integration tests. The distributed shape is verified against a real Kafka broker by a multi-process harness (`npm run e2e:kafka`, run in CI): the Docker image, multiple schedulers, workers, and relays, process kills, and a broker outage. A live Render deploy and managed brokers over TLS/SASL remain unverified (see [Limitations](#limitations)).
 
-**Test results:** 171 tests passing across 19 Jest suites. TypeScript typecheck, ESLint, and production build all pass.
+**Test results:** 175 tests passing across 19 Jest suites, plus 6 real-Kafka multi-process scenarios. TypeScript typecheck, ESLint, and production build all pass.
 
 **NexusFlow is a durable workflow orchestration engine built on NestJS and PostgreSQL.** Workflow definitions, versions, runs, task executions, attempts, leases, and fencing tokens are persisted in PostgreSQL, which is the authoritative store. A transactional outbox makes event publication intents durable; a scheduler claims eligible tasks with row locks, leases, and fencing tokens; workers execute deterministic built-in handlers; and an outbox relay publishes events to the message transport (Kafka in production, in-memory in local demos and tests).
 
-> **Status: MVP (vertical slice, all phases A–G implemented and tested).** The full lifecycle — workflow identity, draft versions, DAG validation, publication, run creation, scheduling, worker execution with retries, lease expiry/crash recovery, and the HTTP control plane — is implemented and covered by unit and real-PostgreSQL integration tests. See [Limitations](#limitations) for what is explicitly **not** verified (in particular: no real Kafka broker has been exercised).
+> **Status: MVP (vertical slice, all phases A–G implemented and tested).** The full lifecycle — workflow identity, draft versions, DAG validation, publication, run creation, scheduling, worker execution with retries, lease expiry/crash recovery, and the HTTP control plane — is implemented and covered by unit and real-PostgreSQL integration tests, and the multi-process deployment is exercised over a real Kafka broker (see [Real-Kafka multi-process harness](#real-kafka-multi-process-harness)). See [Limitations](#limitations) for what is explicitly **not** verified.
 
 ## Goals
 
@@ -43,7 +43,7 @@ NexusFlow does **not** claim exactly-once task execution or exactly-once externa
 
 - **Retry and failure semantics** (Phase E): retryable failures with `maxAttempts`/`retryDelayMs`, `FAIL_WORKFLOW` and `SKIP_DOWNSTREAM` failure policies, `BLOCKED` propagation for downstream of failed tasks, fan-in (all prerequisites) activation, and the exact workflow completion algorithm (B.5) with `workflow.run.succeeded` / `workflow.run.failed` events.
 
-- **Crash recovery:** scheduler and worker crash recovery, lease expiry, stale-worker rejection, relay crash recovery, and transport publish-failure handling. These behaviors are covered by real-PostgreSQL integration tests using the in-memory transport; real Kafka outage behavior remains unverified.
+- **Crash recovery:** scheduler and worker crash recovery, lease expiry, stale-worker rejection, relay crash recovery, and transport publish-failure handling. These behaviors are covered by real-PostgreSQL integration tests using the in-memory transport, and worker/scheduler/relay process kills and a Kafka outage are also exercised against a real broker by the multi-process harness.
 
 - **HTTP control plane** (Phase F): create/inspect workflows, draft versions (create/update/validate/publish/retire), start runs (with idempotency), inspect runs/tasks/attempts, health + readiness, API-key authentication with server-side tenant binding (`X-Tenant-Id` optional, must match), stable status codes (201/200/404/409/422/400/401/403), and no raw database diagnostics in responses.
 - **Operations** (Phase G): role-gated single application (`api`, `scheduler`, `worker`, `outbox-relay`, `all`), fail-fast PostgreSQL check at startup, health/readiness endpoints, graceful shutdown (the outbox relay fully drains its in-flight publish cycle before its shutdown hook returns, so it never uses the pool or transport after shutdown; loops/transport/pool are then torn down), idempotent migration applier, and an executable end-to-end demo (`npm run demo`).
@@ -65,12 +65,14 @@ NexusFlow does **not** claim exactly-once task execution or exactly-once externa
 .
 ├── AGENTS.md
 ├── Dockerfile                # multi-stage production image (all roles)
+├── docker-compose.e2e.yml    # real-Kafka multi-process harness (verification only, ADR 005)
 ├── render.yaml               # Render blueprint: managed PG + one service per role
 ├── docs/
 │   ├── architecture/final-architecture-contract.md
 │   └── adr/                  # architecture decision records
 ├── scripts/
-│   └── e2e-demo.ts           # executable end-to-end demo (npm run demo)
+│   ├── e2e-demo.ts           # executable end-to-end demo (npm run demo)
+│   └── kafka-e2e.mjs         # real-Kafka multi-process harness driver (npm run e2e:kafka)
 ├── src/
 │   ├── app.module.ts         # role-gated single application
 │   ├── main.ts               # bootstrap: DB check, HTTP for api/all roles
@@ -156,7 +158,10 @@ Copy `.env.example` to `.env` (or export the variables) and adjust. Key variable
 | `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | Kafka brokers (kafka transport only) |
 | `KAFKA_SSL` | `false` | `true` \| `false`. Required (`true`) for managed brokers; mandatory when SASL is configured. |
 | `KAFKA_SASL_MECHANISM` / `_USERNAME` / `_PASSWORD` | — (unset) | Broker auth: `plain` (Confluent Cloud) or `scram-sha-256` / `scram-sha-512` (Upstash, Redpanda) + credentials. All three set together, with `KAFKA_SSL=true`; partial or plaintext-SASL config is a boot error. |
-| `KAFKA_TOPIC_PARTITIONS` / `KAFKA_TOPIC_REPLICATION_FACTOR` | `3` / `1` | Used only when the outbox relay creates a **missing** topic at startup; existing topics are never changed. Managed brokers usually need replication factor `3` (Confluent Cloud requires it). If the credentials may not create topics, pre-create both topics on the broker: the relay checks they exist and fails at startup, naming the missing topics, only if one is still absent. |
+| `NEXUSFLOW_DISPATCH_TOPIC` / `NEXUSFLOW_LIFECYCLE_TOPIC` | `nexusflow.task.dispatch` / `nexusflow.workflow.events` | Kafka topics for task dispatch and lifecycle events. All roles must use the same names. |
+| `NEXUSFLOW_WORKER_GROUP` | `nexusflow-workers` | Kafka consumer group shared by all worker processes |
+| `NEXUSFLOW_SERVICE_ID` | `svc-<pid>-<time>` | Process identity used in lease, claim, and worker owner names and as the Kafka client ID. Leave unset, or make it unique per process: in containers every process is PID 1, and two relays sharing an ID would defeat the relay's claim-ownership check. |
+| `KAFKA_TOPIC_PARTITIONS` / `KAFKA_TOPIC_REPLICATION_FACTOR` | `3` / `1` | Used only when the outbox relay creates a **missing** topic at startup; existing topics are never changed. Managed brokers usually need replication factor `3` (Confluent Cloud requires it). If the credentials may not create topics, pre-create both topics on the broker: the relay checks they exist and fails at startup, naming the missing topics, only if one is still absent. Workers that start before the topics exist wait (logging the topic name) and subscribe once the relay creates them. |
 | `NEXUSFLOW_DEFAULT_TENANT_ID` | `00000000-0000-0000-0000-000000000000` | Informational default echoed in `/health/ready` (must be a UUID). API identity comes from `NEXUSFLOW_API_KEYS`; the key's tenant always wins. |
 | `SCHEDULER_POLL_MS` / `SCHEDULER_BATCH_LIMIT` / `NEXUSFLOW_LEASE_MS` | `250` / `20` / `30000` | Scheduler tuning |
 | `RELAY_POLL_MS` / `RELAY_BATCH_LIMIT` / `RELAY_CLAIM_TTL_MS` / `RELAY_PUBLISH_TIMEOUT_MS` | `250` / `20` / `30000` / `30000` | Outbox relay tuning (publish timeout bounds each broker call and the shutdown drain) |
@@ -239,10 +244,14 @@ docker run -d -p 3000:3000 -e DATABASE_URL='...' -e NEXUSFLOW_ROLE=api nexusflow
 # all with NEXUSFLOW_TRANSPORT=kafka and KAFKA_BOOTSTRAP_SERVERS set.
 ```
 
-> Note: the `Dockerfile` is provided as reviewed, unexecuted
-> infrastructure — no Docker daemon is available in this environment, so
-> `docker build` has not been run here. Validate it in CI before
-> depending on it.
+The image is built from this `Dockerfile` on every CI run by the
+`kafka-e2e` job, which then runs it as 1 api, 2 schedulers, 2 workers,
+and 2 relays against PostgreSQL 18 and Kafka 4.3.1 (see
+[Real-Kafka multi-process harness](#real-kafka-multi-process-harness)).
+Run the migrator once before the other roles, or use the api's
+`node dist/migrate.js && exec node dist/main.js` start command as the
+harness and Render do. Give each container a unique
+`NEXUSFLOW_SERVICE_ID`, or leave it unset.
 
 ### Render
 
@@ -304,9 +313,11 @@ data on the free database.
 
 > Note: the blueprint has been syntax/structure-validated but not
 > applied to a Render account from here — no credentials or live
-> service are claimed. The first real deploy remains the verification
-> step for the Render path (and for Kafka-backed multi-process
-> operation in general — see [Limitations](#limitations)).
+> service are claimed. Multi-process operation over Kafka is verified
+> locally and in CI by the harness, with the same image and api start
+> command; the first real deploy remains the verification step for
+> Render itself and for a managed broker over TLS/SASL (see
+> [Limitations](#limitations)).
 
 ### Zero-cost demo options
 
@@ -320,9 +331,10 @@ Ways to run the engine for $0, most reliable first:
    database, fixed local-only demo secret.
 2. **Local Docker, one container per role ($0, your machine).**
    Full production shape (separate api/scheduler/worker/relay plus
-   local PostgreSQL and local Kafka) with no hosting bill — but the
-   `Dockerfile` is reviewed, unexecuted infrastructure (no Docker
-   daemon here), and you must provide the Kafka broker yourself.
+   local PostgreSQL and local Kafka) with no hosting bill.
+   `docker-compose.e2e.yml` shows a working setup (it is the
+   verification harness, with throwaway test credentials, not a
+   supported deployment).
 3. **Hosted single-process demo (researched, NOT verified): $0.**
    One Render Free web service running `role=all`, plus a free
    Neon Postgres (no expiry, scales to zero) and a free Upstash
@@ -428,7 +440,7 @@ npm run lint
 npm run build
 ```
 
-CI (`.github/workflows/main.yml`) runs the full suite, lint, typecheck, and build on every push/PR to `master`, plus a `demo` job that builds, runs the compiled migrations, and executes `npm run demo` against a PostgreSQL service.
+CI (`.github/workflows/main.yml`) runs the full suite, lint, typecheck, and build on every push/PR to `master`, a `demo` job that builds, runs the compiled migrations, and executes `npm run demo` against a PostgreSQL service, and a `kafka-e2e` job that runs the real-Kafka multi-process harness (below) and uploads the container logs.
 
 Suite overview (at the current HEAD):
 
@@ -438,7 +450,7 @@ Suite overview (at the current HEAD):
 | `test/unit/env.spec.ts` | unit | env parsing/validation: defaults, DATABASE_URL, role/transport, memory guard for worker + outbox-relay, tenant UUID, tuning ints, DATABASE_SSL explicit/auto-detect/override, Render internal-URL shape, pool/check consistency, API keys, Kafka security |
 | `test/unit/api-key-auth.spec.ts` | unit | constant-time key lookup, Bearer guard (missing/malformed/valid), server-side tenant binding (match/403 mismatch/422 malformed/fail-closed) |
 | `test/unit/health.controller.spec.ts` | unit | liveness plus the readiness status contract: 200 `ready` vs 503 `not_ready` when PostgreSQL is down (no database needed) |
-| `test/unit/kafka-transport.spec.ts` | unit (mocked `kafkajs`) | client/producer/consumer wiring, topic bootstrap (configurable partitions/replication, creates only missing topics, tolerates denied or racing creation when the topics exist, clear error when one is still missing), message mapping, crash reconnect, shutdown, TLS/SASL wiring, connect/send failure propagation |
+| `test/unit/kafka-transport.spec.ts` | unit (mocked `kafkajs`) | client/producer/consumer wiring, topic bootstrap (configurable partitions/replication, creates only missing topics, tolerates denied or racing creation when the topics exist, clear error when one is still missing), consumer waits for a missing dispatch topic (other subscribe errors still fail; close ends the wait), message mapping, crash reconnect, shutdown, TLS/SASL wiring, connect/send failure propagation |
 | `test/database/database.module.spec.ts` | unit | pool error handler never leaks driver diagnostics to logs |
 | `test/database/database.service.spec.ts` | unit (mocked `pg` pool) | query delegation, transaction commit/rollback/release paths, pool shutdown |
 | `test/database/migrations-applier.spec.ts` | unit (mocked `pg`) | migration-directory resolution; TLS-aware reachability check (explicit DATABASE_SSL, sslmode auto-detect, plain local, override parity with the app pool) |
@@ -450,11 +462,50 @@ Suite overview (at the current HEAD):
 | `test/integration/worker-execution.spec.ts` | **real PostgreSQL** | eligibility/fencing validation, stale-completion rejection, lease renewal, timeout, retry scheduling, SKIP_DOWNSTREAM, fan-in, completion algorithm |
 | `test/integration/outbox-relay.spec.ts` | **real PostgreSQL** | SKIP LOCKED claims, publish-outside-tx, conditional marking, failure recording, claim expiry recovery, at-least-once dedupe |
 | `test/integration/http-api.spec.ts` | **real PostgreSQL** + real HTTP | full control plane: status codes, tenant isolation, idempotent run replay, no DB diagnostics leakage |
-| `test/integration/end-to-end.spec.ts` | **real PostgreSQL** | crash-recovery scenarios: worker crash mid-execution (lease expiry + stale-token rejection), FAIL_WORKFLOW, SKIP_DOWNSTREAM, retry-then-success, real handler timeout recorded as `TIMED_OUT`, full lifecycle event stream |
+| `test/integration/end-to-end.spec.ts` | **real PostgreSQL** | crash-recovery scenarios: worker crash mid-execution (lease expiry + stale-token rejection, rejected stale report not logged as success), a dispatch delivered late in its lease still completes (lease renewed at start), FAIL_WORKFLOW, SKIP_DOWNSTREAM, retry-then-success, real handler timeout recorded as `TIMED_OUT`, full lifecycle event stream |
 | `test/integration/failure-injection.spec.ts` | **real PostgreSQL** | PostgreSQL connection killed before COMMIT of claim, success, failure, and run-start transactions (no partial state, retry applies once); concurrent final-task completion, success-vs-FAIL_WORKFLOW race, duplicate concurrent reports |
 | `test/database/immutability-guards.spec.ts` | **real PostgreSQL** | migration 003 guards: published definitions, terminal runs/tasks/attempts, published outbox events, fencing-token monotonicity |
 
 Integration tests start a real, throwaway PostgreSQL server (via the `embedded-postgres` dev dependency) and apply the real migrations — schema and concurrency behavior are tested against an actual database, not a mock.
+
+### Real-Kafka multi-process harness
+
+```bash
+npm run e2e:kafka            # build, start, run every scenario, tear down
+npm run e2e:kafka -- --keep  # leave the stack running afterwards
+```
+
+Requires Docker with Compose v2 (ADR 005). `docker-compose.e2e.yml`
+starts PostgreSQL 18, Apache Kafka 4.3.1 (topic auto-creation off), and
+the image built from the `Dockerfile` as 1 api, 2 schedulers, 2
+workers, and 2 relays, with a 5 s lease. `scripts/kafka-e2e.mjs` drives
+the HTTP API, kills containers, stops the broker, and asserts on
+PostgreSQL state only (never Kafka offsets): expected run and task
+states, exactly one `SUCCEEDED` attempt per succeeded task carrying the
+task's highest fencing token, strictly increasing fencing tokens, and
+every outbox event published.
+
+| Scenario | What it shows |
+| --- | --- |
+| Startup (before the scenarios) | Workers start before any relay, wait for the missing dispatch topic, and subscribe once the relays create it |
+| Fan-out/fan-in (1 → 12 → 1) | All 14 tasks succeed across both workers |
+| Failure policies | `FAIL_WORKFLOW` and `SKIP_DOWNSTREAM` over Kafka reach the same states as the in-process tests |
+| Scheduler and relay kill | The surviving scheduler and relay finish a 6-step chain |
+| Worker kill mid-task | Lease expiry and reclaim with a higher fencing token; the other worker succeeds (about 50 s, mostly the 30 s Kafka session timeout) |
+| 45 s task (longer than the 30 s session timeout) | The task succeeds with exactly one `SUCCEEDED` attempt; worker log lines about rebalances or stale reports are recorded as observations |
+| Kafka outage | Outbox rows stay durable while the broker is down; the run completes after it restarts |
+
+Host ports default to 25432 (PostgreSQL) and 23000 (API), below the OS
+dynamic port range; override with `E2E_PG_PORT` / `E2E_API_PORT`.
+Container logs are written to `E2E_LOG_DIR` (default: a new directory
+under the OS temp dir). All credentials in the compose file are
+throwaway test values; it is verification tooling, not a deployment.
+
+The harness found three defects, all fixed with regression tests: a
+lease livelock when a dispatch waited in the queue for most of its
+lease (the worker now renews right after starting), workers exiting at
+boot when the dispatch topic did not exist yet, and a worker log that
+reported rejected stale results as successes.
 
 ## Executable end-to-end demo
 
@@ -464,8 +515,10 @@ Integration tests start a real, throwaway PostgreSQL server (via the `embedded-p
 
 Honest boundaries of what is verified:
 
-- **No real Kafka broker has been exercised.** The Kafka transport is implemented and unit-tested with a mocked `kafkajs` client, but no broker is available in this environment, so dispatch over a real Kafka cluster, consumer-group rebalancing, broker outages, and the SASL_SSL handshake are **unverified** (TLS/SASL wiring is configured and unit-tested, including failure propagation, but no live broker has authenticated this client yet). The integration/E2E suites run on the in-memory transport, which is a same-process double of the transport interface — it validates the outbox/relay/scheduler/worker behavior, not Kafka.
-- **No real multi-process deployment tested** (requires Kafka). Concurrency is instead proven by concurrent in-process schedulers/workers against real PostgreSQL row locking.
+- **Kafka is verified only against a single-node, plaintext broker.** The harness exercises dispatch, consumer-group rebalancing, process kills, and a broker outage against Apache Kafka 4.3.1 in Docker. **Unverified:** managed brokers over TLS with SASL (the wiring is unit-tested, including failure propagation, but no live broker has authenticated this client), multi-broker clusters with replication factor 3, and the "topic creation denied but topics already exist" path. The Jest integration suites still run on the in-memory transport.
+- **No live Render deploy.** Multi-process operation is verified with Docker Compose locally and in CI, not on Render; the blueprint has not been applied to a Render account.
+- **Each worker process runs one task at a time.** kafkajs runs handlers inside `eachMessage` with default consumer settings, so a long handler delays every dispatch behind it on the same partition, and a handler longer than the 30 s session timeout can make Kafka drop the worker from the group and redeliver (fencing rejects the duplicate's report). Size the worker count and keep handlers short; recovery after a worker crash takes about the session timeout.
+- **A consumer restart that fails is not retried.** After a `consumer.crash`, the transport restarts the consumer once after 1 s; if that restart fails, the worker process stays up without consuming. kafkajs recovered on its own in the harness's broker-outage scenario, but this path is not covered.
 - **Single-tenant isolation is by column + query**, not by Postgres row-level security.
 - **`IGNORE_FAILURE` failure policy is not implemented** (deferred by the contract; the API rejects it).
 - **No cancellation API** (schema supports `cancellation_requested_at`; the endpoint is not part of this MVP).
@@ -492,7 +545,7 @@ Consult `AGENTS.md` before asking coding agents to make changes.
 
 ## Roadmap (remaining)
 
-1. Verify the Kafka transport against a real broker (dispatch, consumer groups, broker outage) and run a multi-process deployment.
+1. Deploy to Render with a managed Kafka broker over TLS/SASL (multi-process operation over a local real broker is already verified by the harness).
 2. Cancellation API and cooperative task cancellation.
 3. `IGNORE_FAILURE` failure policy (per contract deferral).
 4. Observability (structured metrics/traces), per-tenant rate limiting, and stronger authn/z (OIDC/JWT, key scopes/expiry).
