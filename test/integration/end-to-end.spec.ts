@@ -8,6 +8,7 @@
  * execution -> conditional completion -> dependency activation ->
  * workflow completion, with retries and failure policies.
  */
+import { Logger } from '@nestjs/common';
 import type { Pool } from 'pg';
 
 import { baseConfig, createEngine, Engine, setupRun, task } from '../helpers/engine';
@@ -108,6 +109,7 @@ describe('end-to-end workflow execution', () => {
     // Long sleep handler with a short lease: the worker "crashes" (the
     // test never reports) and the lease expires while the handler would
     // still be running. Recovery reclaims with a higher fencing token.
+    const logSpy = jest.spyOn(Logger.prototype, 'log');
     const { workflowRunId } = await setupRun(
       engine,
       [
@@ -191,6 +193,17 @@ describe('end-to-end workflow execution', () => {
     ).rows.map((r) => r.state);
     expect(attemptStates[0]).toBe('ABANDONED');
     expect(attemptStates).toContain('SUCCEEDED');
+
+    // The stale first worker's rejected report must not be logged as a
+    // success; only the replacement attempt's accepted report is.
+    const messages = logSpy.mock.calls.map((call) => String(call[0]));
+    logSpy.mockRestore();
+    expect(messages).toContainEqual(
+      expect.stringMatching(/^Success report for .* not applied \(stale or duplicate\)/),
+    );
+    expect(messages.filter((m) => /^Task longrun succeeded/.test(m))).toEqual([
+      expect.stringMatching(/\(attempt [2-9]\d*\)$/),
+    ]);
   }, 30_000);
 
   it('a dispatch delivered late in its lease still completes: the worker renews right after starting', async () => {

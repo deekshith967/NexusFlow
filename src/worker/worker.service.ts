@@ -230,16 +230,25 @@ export class WorkerService implements OnModuleInit, OnApplicationShutdown {
     const { result, timedOut } = outcome;
 
     if (result.status === 'succeeded') {
-      await completeSuccess(this.database, {
+      const report = await completeSuccess(this.database, {
         taskExecutionId: payload.taskExecutionId,
         attemptId: payload.taskAttemptId,
         fencingToken: payload.fencingToken,
         workerId: this.workerId,
         output: result.output,
       });
-      this.logger.log(
-        `Task ${payload.taskKey ?? payload.taskExecutionId} succeeded (attempt ${payload.attemptNumber})`,
-      );
+
+      // Only claim success when the database accepted the report; a
+      // stale or duplicate report changes nothing (D.11).
+      if (report.applied) {
+        this.logger.log(
+          `Task ${payload.taskKey ?? payload.taskExecutionId} succeeded (attempt ${payload.attemptNumber})`,
+        );
+      } else {
+        this.logger.log(
+          `Success report for ${payload.taskExecutionId} not applied (stale or duplicate); run=${report.runState}`,
+        );
+      }
     } else {
       await this.reportFailure(payload, definition, {
         code: result.failureCode,
